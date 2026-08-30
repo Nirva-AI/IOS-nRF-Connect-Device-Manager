@@ -301,9 +301,14 @@ public class FirmwareUpgradeManager: FirmwareUpgradeController, ConnectionObserv
            case let McuMgrError.returnCode(returnCode) = mcuMgrError {
             if returnCode == .unsupported {
                 if imageManager.transport.mode == .default {
-                    log(msg: "Command Unsupported Error Detected. Attempting Reset into Firmware Loader Mode...", atLevel: .debug)
-                    buttonlessResetIntoFirmwareLoader()
-                    return // swallow error for Firmware Loader Mode switch.
+                    if let bleTransport = imageManager.transport as? McuMgrBleTransport,
+                       bleTransport.centralManager == nil {
+                        log(msg: "Firmware Loader Mode is unavailable on an adopted connection.", atLevel: .error)
+                    } else {
+                        log(msg: "Command Unsupported Error Detected. Attempting Reset into Firmware Loader Mode...", atLevel: .debug)
+                        buttonlessResetIntoFirmwareLoader()
+                        return // swallow error for Firmware Loader Mode switch.
+                    }
                 }
                 // 'default' mode means Application Mode. 'alternate' is Firmware
                 // Loader. So if there's an unsupported command error and we're
