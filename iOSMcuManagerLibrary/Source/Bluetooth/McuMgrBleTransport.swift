@@ -38,7 +38,11 @@ public class McuMgrBleTransport: NSObject {
     
     /// The CBCentralManager instance from which the peripheral was obtained.
     /// This is used to connect and cancel connection.
-    internal let centralManager: CBCentralManager
+    internal let centralManager: CBCentralManager?
+    /// True when the caller owns the CoreBluetooth connection. In this mode
+    /// the transport may use the supplied peripheral, but must never retrieve,
+    /// connect, disconnect, or replace it.
+    internal let adoptsExistingConnection: Bool
     /// The queue used to buffer requests when another one is in progress.
     private let operationQueue: OperationQueue
     /// Lock used to wait for callbacks before continuing the request. This lock
@@ -143,7 +147,26 @@ public class McuMgrBleTransport: NSObject {
         self.init(
             peripheral, peripheral.identifier,
             CBCentralManager(delegate: nil, queue: .global(qos: .userInitiated)),
-            configuration ?? DefaultTransportConfiguration()
+            configuration ?? DefaultTransportConfiguration(),
+            adoptsExistingConnection: false
+        )
+    }
+
+    /// Creates a BLE transport that uses an already-connected peripheral.
+    ///
+    /// The caller remains the owner of the `CBCentralManager` connection and
+    /// is responsible for temporarily assigning this transport as the
+    /// peripheral delegate. `close()` never cancels or changes that connection.
+    /// When the owning central observes a disconnect, it must call
+    /// `connectionDidClose(error:)` so firmware-upgrade reset can complete.
+    public convenience init(
+        adoptingConnected peripheral: CBPeripheral,
+        _ configuration: Configuration? = nil
+    ) {
+        self.init(
+            peripheral, peripheral.identifier, nil,
+            configuration ?? DefaultTransportConfiguration(),
+            adoptsExistingConnection: true
         )
     }
 
@@ -165,11 +188,19 @@ public class McuMgrBleTransport: NSObject {
         let peripheral = centralManager.retrievePeripherals(withIdentifiers: [targetIdentifier]).first //can return nil oddly enough
 
         self.init(peripheral, targetIdentifier, centralManager,
-                  configuration ?? DefaultTransportConfiguration())
+                  configuration ?? DefaultTransportConfiguration(),
+                  adoptsExistingConnection: false)
     }
 
-    private init(_ peripheral: CBPeripheral?, _ targetIdentifier: UUID, _ centralManager: CBCentralManager, _ configuration: Configuration) {
+    private init(
+        _ peripheral: CBPeripheral?,
+        _ targetIdentifier: UUID,
+        _ centralManager: CBCentralManager?,
+        _ configuration: Configuration,
+        adoptsExistingConnection: Bool
+    ) {
         self.centralManager = centralManager
+        self.adoptsExistingConnection = adoptsExistingConnection
         self.identifier = targetIdentifier
         self.connectionLock = ResultLock(isOpen: false)
         self.writeState = McuMgrBleTransportWriteState()
@@ -182,7 +213,7 @@ public class McuMgrBleTransport: NSObject {
         self.modePeripherals = [:]
         super.init()
 
-        self.centralManager.delegate = self
+        self.centralManager?.delegate = self
         if let peripheral {
             modePeripherals[mode] = peripheral
         }
@@ -224,6 +255,9 @@ extension McuMgrBleTransport: McuMgrTransport {
     }
     
     public func switchMode(to newMode: McuMgrTransportMode, with modeParameter: Any?) throws {
+        guard !adoptsExistingConnection else {
+            throw McuMgrBleTransportError.modeSwitchUnavailableForAdoptedConnection
+        }
         guard mode != newMode else {
             throw McuMgrBleTransportError.alreadyInRequestedMode
         }
@@ -313,12 +347,30 @@ extension McuMgrBleTransport: McuMgrTransport {
     }
     
     public func close() {
+        guard !adoptsExistingConnection else {
+            softReset()
+            return
+        }
         if let peripheral = modePeripherals[mode],
            peripheral.state == .connected || peripheral.state == .connecting {
             log(msg: "Cancelling connection...", atLevel: .verbose)
             state = .disconnecting
-            centralManager.cancelPeripheralConnection(peripheral)
+            centralManager?.cancelPeripheralConnection(peripheral)
         }
+    }
+
+    /// Relays a disconnect observed by the `CBCentralManager` that owns an
+    /// adopted connection. Delegate ownership remains with the caller until
+    /// this callback returns.
+    public func connectionDidClose(error: Error? = nil) {
+        guard adoptsExistingConnection, state != .disconnected else { return }
+        if let error {
+            log(msg: "Adopted peripheral disconnected: \(error.localizedDescription)", atLevel: .warning)
+        } else {
+            log(msg: "Adopted peripheral disconnected", atLevel: .info)
+        }
+        didDisconnect(preservingPeripheralDelegate: true)
+        notifyStateChanged(.disconnected)
     }
     
     public func addObserver(_ observer: ConnectionObserver) {
@@ -352,8 +404,10 @@ extension McuMgrBleTransport: McuMgrTransport {
         robWriteBuffer = McuMgrBleROBWriteBuffer(logDelegate)
     }
     
-    internal func didDisconnect() {
-        modePeripherals[mode]?.delegate = nil
+    internal func didDisconnect(preservingPeripheralDelegate: Bool = false) {
+        if !preservingPeripheralDelegate {
+            modePeripherals[mode]?.delegate = nil
+        }
         smpCharacteristic = nil
         connectionLock.open(McuMgrTransportError.disconnected)
         state = .disconnected
@@ -365,7 +419,8 @@ extension McuMgrBleTransport: McuMgrTransport {
     ///
     /// - returns: A `Result` containing the full response `Data` if successful, `Error` if not. Note that if `McuMgrTransportError.waitAndRetry` is returned, said operation needs to be done externally to this call.
     private func _send(data: Data, timeoutInSeconds: Int) -> Result<Data, Error> {
-        if centralManager.state == .poweredOff || centralManager.state == .unsupported {
+        if let centralManager,
+           centralManager.state == .poweredOff || centralManager.state == .unsupported {
             return .failure(McuMgrBleTransportError.centralManagerPoweredOff)
         }
 
@@ -374,7 +429,12 @@ extension McuMgrBleTransport: McuMgrTransport {
         // Wait until it is ready, and timeout if we do not get a valid peripheral instance
         let targetPeripheral: CBPeripheral
 
-        if let existing = modePeripherals[mode], centralManager.state == .poweredOn {
+        if adoptsExistingConnection {
+            guard let existing = modePeripherals[mode], existing.state == .connected else {
+                return .failure(McuMgrTransportError.disconnected)
+            }
+            targetPeripheral = existing
+        } else if let existing = modePeripherals[mode], centralManager?.state == .poweredOn {
             targetPeripheral = existing
         } else {
             connectionLock.close(key: McuMgrBleTransportKey.awaitingCentralManager.rawValue)
@@ -418,6 +478,9 @@ extension McuMgrBleTransport: McuMgrTransport {
                 // the request can be sent.
                 log(msg: "Connecting...", atLevel: .verbose)
                 state = .connecting
+                guard let centralManager else {
+                    return .failure(McuMgrTransportError.disconnected)
+                }
                 centralManager.connect(targetPeripheral)
             case .connecting:
                 log(msg: "Device is connecting...", atLevel: .info)
@@ -579,6 +642,7 @@ public enum McuMgrBleTransportError: Error, LocalizedError {
     case alreadyInRequestedMode
     case modeSwitchRequestedWithPeripheralStillConnected
     case modeSwitchRequestedWithoutPeripheral
+    case modeSwitchUnavailableForAdoptedConnection
     
     public var errorDescription: String? {
         switch self {
@@ -598,6 +662,8 @@ public enum McuMgrBleTransportError: Error, LocalizedError {
             return "Cannot switch mode (CBPeripheral) when the previous mode (CBPeripheral) is still connected to this transport."
         case .modeSwitchRequestedWithoutPeripheral:
             return "There's no CBPeripheral attached to the requested mode switch."
+        case .modeSwitchUnavailableForAdoptedConnection:
+            return "Cannot switch mode on a connection owned by another central manager."
         }
     }
 }

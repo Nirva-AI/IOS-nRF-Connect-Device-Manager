@@ -1017,7 +1017,13 @@ public class FirmwareUpgradeManager: FirmwareUpgradeController, ConnectionObserv
                 return
             }
             
-            firmwareLoaderFinder = FirmwareUpgradePeripheralFinder(bleTransport.centralManager, searchName: resetBootloaderName)
+            guard let centralManager = bleTransport.centralManager else {
+                fail(error: FirmwareUpgradeError.unknown(
+                    "Reset into Firmware Loader Mode is unavailable on an adopted connection."
+                ))
+                return
+            }
+            firmwareLoaderFinder = FirmwareUpgradePeripheralFinder(centralManager, searchName: resetBootloaderName)
             log(msg: "Looking for device named \(resetBootloaderName) after reset...", atLevel: .debug)
             firmwareLoaderFinder?.find(with: firmwareLoaderFinderCallback)
             return // Do not proceed. firmwareLoaderFinderCallback will take over.
