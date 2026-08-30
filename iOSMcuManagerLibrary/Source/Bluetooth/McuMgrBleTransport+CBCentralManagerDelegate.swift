@@ -15,7 +15,7 @@ extension McuMgrBleTransport: CBCentralManagerDelegate {
     public func centralManagerDidUpdateState(_ central: CBCentralManager) {
         switch central.state {
         case .poweredOn:
-            if let peripheral = centralManager
+            if let peripheral = central
                 .retrievePeripherals(withIdentifiers: [identifier])
                 .first {
                 log(msg: "\(#function): Setting Peripheral for \(mode) mode.", atLevel: .debug)
